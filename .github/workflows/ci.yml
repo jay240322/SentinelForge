@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - develop
+      - 'feature/**'
   pull_request:
     branches:
       - develop
@@ -137,6 +138,45 @@ jobs:
           fi
           echo "No generated secrets found in deploy/."
 
+  cli-test:
+    name: CLI Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Validate CLI shell syntax
+        run: |
+          bash -n scripts/sentinelforge
+          bash -n scripts/install-cli.sh
+          bash -n scripts/tests/cli-test.sh
+
+      - name: Verify CLI scripts are executable in Git
+        run: |
+          for script in scripts/sentinelforge scripts/install-cli.sh scripts/tests/cli-test.sh; do
+            mode=$(git ls-files -s "$script" | awk '{print $1}')
+            if [ "$mode" != "100755" ]; then
+              echo "$script is committed as $mode; fix with: git update-index --chmod=+x $script" >&2
+              exit 1
+            fi
+          done
+          echo "CLI scripts are committed with mode 100755."
+
+      - name: Run ShellCheck
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=warning \
+              scripts/sentinelforge \
+              scripts/install-cli.sh \
+              scripts/tests/cli-test.sh
+          else
+            echo "ShellCheck is not available on this runner; skipping."
+          fi
+
+      - name: Run CLI test suite (Docker stubs)
+        run: bash scripts/tests/cli-test.sh
+
   security-audit:
     name: Security & Secret Leak Audit
     runs-on: ubuntu-latest
@@ -153,7 +193,7 @@ jobs:
   docker-publish:
     name: Build and Push Docker Images
     runs-on: ubuntu-latest
-    needs: [backend-test, security-audit, installer-test]
+    needs: [backend-test, security-audit, installer-test, cli-test]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
 
     steps:

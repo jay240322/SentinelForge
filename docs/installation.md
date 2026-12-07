@@ -6,10 +6,10 @@ SentinelForge: a single-host Docker Compose deployment.
 Kubernetes, Minikube and Argo CD remain fully supported and are documented
 separately in the [README](../README.md#kubernetes-deployment-minikube--argo-cd).
 
-> **Status:** the installer and Compose stack are implemented and covered by an
-> automated, Docker-stubbed test suite. A live end-to-end installation must be
-> performed on a machine with a running Docker daemon before calling a specific
-> release production-ready.
+> **Status:** the installer, Compose stack and `sentinelforge` CLI are implemented
+> and covered by automated, Docker-stubbed test suites. A live end-to-end
+> installation must be performed on a machine with a running Docker daemon before
+> calling a specific release production-ready.
 
 ---
 
@@ -23,6 +23,7 @@ separately in the [README](../README.md#kubernetes-deployment-minikube--argo-cd)
 - [Generated secrets](#generated-secrets)
 - [Accessing SentinelForge](#accessing-sentinelforge)
 - [Create or promote an administrator](#create-or-promote-an-administrator)
+- [Installing and using the CLI](#installing-and-using-the-cli)
 - [Lifecycle commands](#lifecycle-commands)
 - [Updating SentinelForge](#updating-sentinelforge)
 - [Viewing logs](#viewing-logs)
@@ -383,10 +384,50 @@ token/session.
 
 ---
 
+## Installing and using the CLI
+
+The `sentinelforge` CLI is the recommended operator interface. Install it from a
+checkout:
+
+```bash
+./scripts/install-cli.sh
+```
+
+Or download the installer when no checkout is available:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jay240322/sentinelforge/main/scripts/install-cli.sh | bash
+```
+
+Then install or reconcile the stack:
+
+```bash
+sentinelforge install
+sentinelforge status
+```
+
+The CLI supports `install`, `start`, `stop`, `restart`, `status`, `logs`,
+`update`, `backup`, `restore`, `uninstall`, `doctor` and `version`. It reads
+`.env` without sourcing it, redacts secrets from logs, and never deletes volumes
+without a separate typed confirmation. Full command reference, examples and exit
+codes: [docs/cli.md](cli.md).
+
+Remove only the CLI launcher and companion files with:
+
+```bash
+./scripts/install-cli.sh --uninstall
+```
+
+This leaves `~/.sentinelforge`, Docker volumes, `.env` and backups untouched.
+
+---
+
 ## Lifecycle commands
 
-The installer does not install a global CLI yet. Use Compose directly, or define
-this shell helper once per session:
+The CLI is preferred. The manual Compose equivalents remain available for
+diagnostics or air-gapped operation.
+
+Define this shell helper once per session:
 
 ```bash
 sf() {

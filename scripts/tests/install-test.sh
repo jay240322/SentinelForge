@@ -410,16 +410,27 @@ test_platform_detection() {
 
 test_docker_checks() {
     begin_case "docker-missing"
-    local nodocker_path="/usr/bin:/bin"
+    # Build a PATH that has the preflight tools but deliberately omits docker so
+    # this case runs even on hosts and CI runners where Docker is installed.
+    local nodocker_bin="${CASE_DIR}/nodocker-bin"
+    local tool resolved
+    mkdir -p "$nodocker_bin"
+    for tool in bash sh env uname grep curl awk mktemp cmp install sed dirname head cat tr cut date; do
+        resolved=$(command -v "$tool" 2>/dev/null || true)
+        if [[ -n "$resolved" ]]; then
+            ln -sf "$resolved" "${nodocker_bin}/${tool}"
+        fi
+    done
+    # Defensive: never let a docker shim leak into the restricted PATH.
+    rm -f "${nodocker_bin}/docker" "${nodocker_bin}/docker-compose"
+
     set +e
-    env -i PATH="$nodocker_path" HOME="$CASE_DIR/home" TMPDIR="${TMPDIR:-/tmp}" \
+    env -i PATH="$nodocker_bin" HOME="$CASE_DIR/home" TMPDIR="${TMPDIR:-/tmp}" \
         "$INSTALL_SCRIPT" --dir "${CASE_DIR}/install" >"${CASE_DIR}/missing.log" 2>&1
     local status=$?
     set -e
     LAST_OUTPUT=$(cat "${CASE_DIR}/missing.log")
-    if PATH="$nodocker_path" command -v docker >/dev/null 2>&1; then
-        ok "skipped docker-missing (docker is available in /usr/bin)"
-    elif (( status != 0 )); then
+    if (( status != 0 )); then
         ok "fails when docker is missing"
         assert_contains "$LAST_OUTPUT" "Docker is not installed" "reports missing Docker"
     else

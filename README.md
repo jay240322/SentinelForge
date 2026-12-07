@@ -22,7 +22,6 @@ WSL2 or on Linux/macOS.
 ```bash
 git clone https://github.com/jay240322/sentinelforge.git
 cd sentinelforge
-git switch feature/installer   # or the branch/tag containing the installer
 ./scripts/install.sh
 ```
 
@@ -60,9 +59,26 @@ default.
 ./scripts/uninstall.sh --purge-data
 ```
 
-Full documentation: [docs/installation.md](docs/installation.md). The planned
-`sentinelforge start|stop|status|logs|update|uninstall` CLI is specified in
-[docs/cli-design.md](docs/cli-design.md).
+Full documentation: [docs/installation.md](docs/installation.md).
+
+### Install the `sentinelforge` CLI
+
+The CLI wraps the same installer and Compose stack with health checks, redacted
+logs, safe backups and explicit confirmations for destructive operations:
+
+```bash
+./scripts/install-cli.sh
+sentinelforge install
+sentinelforge status
+sentinelforge logs backend --tail 100 --no-follow
+sentinelforge backup
+sentinelforge update --check
+```
+
+It supports `install`, `start`, `stop`, `restart`, `status`, `logs`, `update`,
+`backup`, `restore`, `uninstall`, `doctor` and `version`. See
+[docs/cli.md](docs/cli.md) for the command reference, examples, exit codes and
+data-safety guarantees.
 
 ### Compose layout
 

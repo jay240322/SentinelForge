@@ -1,0 +1,2319 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# SentinelForge CLI
+#
+# A small operator interface for a single self-hosted Docker Compose
+# installation. It wraps the deployment in deploy/docker-compose.yml and never
+# reimplements the application.
+#
+# Security rules for this file:
+#   * Never prints secret values from the installation .env.
+#   * Reads .env with awk; it never sources or evals it.
+#   * Redacts known secrets and credential-shaped text from logs.
+#   * Never publishes PostgreSQL or Redis ports.
+#   * Never deletes volumes without a separate, typed confirmation.
+#
+# Usage:
+#   sentinelforge <command> [options]
+#
+# Run "sentinelforge help" for the command list.
+# ==============================================================================
+
+set -Eeuo pipefail
+umask 077
+set +x
+
+readonly CLI_NAME="sentinelforge"
+readonly CLI_VERSION="1.0.0"
+readonly DEFAULT_PROJECT="sentinelforge"
+readonly DEFAULT_PORT="8080"
+readonly DEFAULT_BIND="127.0.0.1"
+readonly DEFAULT_HEALTH_TIMEOUT=240
+readonly DEFAULT_VERIFY_TIMEOUT=60
+readonly DEFAULT_STOP_TIMEOUT=15
+readonly DEFAULT_POLL_INTERVAL=3
+readonly COMPOSE_MIN_MAJOR=2
+readonly DEFAULT_REPO="jay240322/sentinelforge"
+readonly DEFAULT_REF="main"
+readonly BACKEND_IMAGE_REPO="joypatel2403/sentinelforge-backend"
+readonly FRONTEND_IMAGE_REPO="joypatel2403/sentinelforge-frontend"
+readonly REQUIRED_SERVICES=(postgres redis backend frontend gateway)
+readonly ALL_SERVICES=(postgres redis backend frontend gateway)
+readonly LOG_SERVICES=(gateway frontend backend postgres redis migrate)
+
+# ------------------------------------------------------------------------------
+# Global state
+# ------------------------------------------------------------------------------
+INSTALL_DIR="${SENTINELFORGE_HOME:-${HOME:-/tmp}/.sentinelforge}"
+ENV_FILE_OVERRIDE="${SENTINELFORGE_ENV_FILE:-}"
+COMPOSE_FILE_OVERRIDE="${SENTINELFORGE_COMPOSE_FILE:-}"
+PROJECT_OVERRIDE="${SENTINELFORGE_PROJECT:-}"
+PROJECT_SET=false
+if [[ -n "$PROJECT_OVERRIDE" ]]; then
+    PROJECT_SET=true
+fi
+BACKUP_DIR="${SENTINELFORGE_BACKUP_DIR:-${HOME:-/tmp}/sentinelforge-backups}"
+HEALTH_TIMEOUT="${SENTINELFORGE_HEALTH_TIMEOUT:-$DEFAULT_HEALTH_TIMEOUT}"
+VERIFY_TIMEOUT="${SENTINELFORGE_VERIFY_TIMEOUT:-$DEFAULT_VERIFY_TIMEOUT}"
+STOP_TIMEOUT="${SENTINELFORGE_STOP_TIMEOUT:-$DEFAULT_STOP_TIMEOUT}"
+POLL_INTERVAL="${SENTINELFORGE_POLL_INTERVAL:-$DEFAULT_POLL_INTERVAL}"
+REPO_SLUG="${SENTINELFORGE_REPO:-$DEFAULT_REPO}"
+REPO_REF="${SENTINELFORGE_REF:-$DEFAULT_REF}"
+DATA_DIR="${SENTINELFORGE_DATA_DIR:-${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}/sentinelforge}"
+
+COMMAND=""
+COMMAND_ARGS=()
+QUIET=false
+JSON_OUTPUT=false
+ASSUME_YES=false
+DRY_RUN=false
+NO_HTTP=false
+NO_WAIT=false
+INCLUDE_CONFIG=true
+SKIP_MIGRATIONS=false
+
+ENV_FILE=""
+COMPOSE_FILE=""
+PROJECT=""
+PORT="$DEFAULT_PORT"
+BIND_ADDRESS="$DEFAULT_BIND"
+POSTGRES_USER=""
+POSTGRES_PASSWORD=""
+POSTGRES_DB=""
+JWT_SECRET_KEY=""
+BACKEND_IMAGE=""
+FRONTEND_IMAGE=""
+GATEWAY_IMAGE=""
+LAST_BACKUP_DUMP=""
+LAST_BACKUP_CONFIG=""
+LAST_BACKUP_MANIFEST=""
+
+OS_FAMILY=""
+TMP_WORK=""
+LOCK_DIR=""
+LOCK_ACQUIRED=false
+REDACTION_SCRIPT=""
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
+SCRIPT_DIR=""
+if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
+    SCRIPT_DIR=$(cd "$(dirname "$SCRIPT_SOURCE")" && pwd -P)
+fi
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[1;33m'
+    BLUE=$'\033[0;34m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    NC=$'\033[0m'
+else
+    RED=""
+    GREEN=""
+    YELLOW=""
+    BLUE=""
+    CYAN=""
+    BOLD=""
+    NC=""
+fi
+
+# ------------------------------------------------------------------------------
+# Logging
+# ------------------------------------------------------------------------------
+log_info() {
+    [[ "$QUIET" == "true" ]] && return 0
+    printf '%s[INFO]%s %s\n' "$BLUE" "$NC" "$*"
+}
+
+log_success() {
+    [[ "$QUIET" == "true" ]] && return 0
+    printf '%s[ OK ]%s %s\n' "$GREEN" "$NC" "$*"
+}
+
+log_warn() {
+    printf '%s[WARN]%s %s\n' "$YELLOW" "$NC" "$*" >&2
+}
+
+log_error() {
+    printf '%s[FAIL]%s %s\n' "$RED" "$NC" "$*" >&2
+}
+
+log_step() {
+    [[ "$QUIET" == "true" ]] && return 0
+    printf '\n%s%s==> %s%s\n' "$BOLD" "$CYAN" "$*" "$NC"
+}
+
+die() {
+    log_error "$*"
+    exit 1
+}
+
+die_usage() {
+    log_error "$*"
+    printf 'Run "%s help" for usage.\n' "$CLI_NAME" >&2
+    exit 2
+}
+
+die_not_installed() {
+    log_error "$*"
+    printf 'Install SentinelForge with: %s install\n' "$CLI_NAME" >&2
+    printf 'Or use the official installer: curl -fsSL https://raw.githubusercontent.com/%s/%s/scripts/install.sh | bash\n' \
+        "$REPO_SLUG" "$REPO_REF" >&2
+    exit 3
+}
+
+die_cancelled() {
+    log_error "${1:-Operation cancelled. Nothing was changed.}"
+    exit 4
+}
+
+on_err() {
+    local line="${1:-unknown}"
+    log_error "Unexpected failure (line ${line}). No secret values were printed."
+    log_error "Run '${CLI_NAME} doctor' for diagnostics, or see docs/cli.md#troubleshooting."
+    exit 1
+}
+
+cleanup() {
+    if [[ -n "${TMP_WORK:-}" && -d "$TMP_WORK" ]]; then
+        rm -rf "$TMP_WORK"
+    fi
+    if [[ -n "${LOCK_DIR:-}" && -d "$LOCK_DIR" && "$LOCK_ACQUIRED" == "true" ]]; then
+        rm -rf "$LOCK_DIR"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Small helpers
+# ------------------------------------------------------------------------------
+normalize_path() {
+    local path="$1" tilde='~'
+
+    case "$path" in
+        "$tilde") path="${HOME:-/tmp}" ;;
+        "$tilde/"*) path="${HOME:-/tmp}/${path#"$tilde/"}" ;;
+    esac
+    case "$path" in
+        /*) ;;
+        *) path="$(pwd -P)/${path}" ;;
+    esac
+    if [[ -d "$path" ]]; then
+        path=$(cd "$path" && pwd -P)
+    elif [[ "$path" != "/" ]]; then
+        path="${path%/}"
+    fi
+    printf '%s' "$path"
+}
+
+file_mode() {
+    local file="$1"
+    case "$OS_FAMILY" in
+        darwin) stat -f '%Lp' "$file" 2>/dev/null || true ;;
+        *) stat -c '%a' "$file" 2>/dev/null || true ;;
+    esac
+}
+
+env_value() {
+    local file="$1" key="$2"
+    awk -v key="$key" '
+        BEGIN { FS = "=" }
+        $1 == key {
+            sub(/^[^=]*=/, "")
+            sub(/\r$/, "")
+            print
+            exit
+        }
+    ' "$file"
+}
+
+is_valid_ipv4() {
+    local ip="$1" IFS=. octet
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    for octet in $ip; do
+        (( 10#$octet <= 255 )) || return 1
+    done
+    return 0
+}
+
+is_valid_port() {
+    local value="$1"
+    [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+    (( value >= 1 && value <= 65535 ))
+}
+
+is_valid_project() {
+    [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ ]]
+}
+
+is_valid_tag() {
+    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+}
+
+is_valid_service() {
+    local candidate="$1" service
+    for service in "${ALL_SERVICES[@]}"; do
+        [[ "$service" == "$candidate" ]] && return 0
+    done
+    return 1
+}
+
+is_valid_log_service() {
+    local candidate="$1" service
+    for service in "${LOG_SERVICES[@]}"; do
+        [[ "$service" == "$candidate" ]] && return 0
+    done
+    return 1
+}
+
+is_true() {
+    case "${1:-}" in
+        1|true|TRUE|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_timeout_settings() {
+    [[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] \
+        || die_usage "Invalid HEALTH_TIMEOUT/SENTINELFORGE_HEALTH_TIMEOUT: expected seconds (got '${HEALTH_TIMEOUT}')."
+    [[ "$VERIFY_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] \
+        || die_usage "Invalid VERIFY_TIMEOUT/SENTINELFORGE_VERIFY_TIMEOUT: expected seconds (got '${VERIFY_TIMEOUT}')."
+    [[ "$STOP_TIMEOUT" =~ ^[1-9][0-9]{0,4}$ ]] \
+        || die_usage "Invalid STOP_TIMEOUT/SENTINELFORGE_STOP_TIMEOUT: expected seconds (got '${STOP_TIMEOUT}')."
+    [[ "$POLL_INTERVAL" =~ ^[1-9][0-9]{0,2}$ ]] \
+        || die_usage "Invalid POLL_INTERVAL/SENTINELFORGE_POLL_INTERVAL: expected seconds (got '${POLL_INTERVAL}')."
+}
+
+confirm_phrase() {
+    local prompt="$1" expected="$2" answer=""
+
+    if [[ ! -t 0 || ! -r /dev/tty ]]; then
+        log_error "Interactive confirmation is required, but no terminal is available."
+        log_error "Re-run with --yes for non-interactive use where the command permits it."
+        return 1
+    fi
+
+    printf '%s' "$prompt" > /dev/tty
+    IFS= read -r answer < /dev/tty || return 1
+    [[ "$answer" == "$expected" ]]
+}
+
+json_escape() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\n'/\\n}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\t'/\\t}
+    printf '%s' "$value"
+}
+
+image_repo() {
+    local ref="$1"
+    if [[ "$ref" == *"@"* ]]; then
+        printf '%s' "${ref%%@*}"
+        return 0
+    fi
+    if [[ "${ref##*/}" == *":"* ]]; then
+        printf '%s' "${ref%:*}"
+    else
+        printf '%s' "$ref"
+    fi
+}
+
+image_with_tag() {
+    local ref="$1" tag="$2" repo
+    repo=$(image_repo "$ref")
+    printf '%s:%s' "$repo" "$tag"
+}
+
+# ------------------------------------------------------------------------------
+# Help
+# ------------------------------------------------------------------------------
+usage() {
+    cat <<'EOF'
+SentinelForge CLI
+
+Usage:
+  sentinelforge <command> [options]
+
+Commands:
+  install              Install or reconcile the Docker Compose stack
+  start                Start the stack and wait for health
+  stop                 Stop containers without removing them or their data
+  restart [service]    Restart all services or one service
+  status               Show container health, URL and data-volume status
+  logs [service]       Show logs (secrets redacted)
+  update               Pull newer images, migrate, restart and verify
+  backup               Create a PostgreSQL dump and configuration archive
+  restore <dump>       Restore a dump with explicit confirmation
+  uninstall            Remove containers/network, preserving data by default
+  doctor               Run read-only diagnostics
+  version              Print CLI and installed component versions
+  help                 Show this help
+
+Global options:
+  --dir PATH           Installation directory (default: ~/.sentinelforge)
+  --project-name NAME  Compose project name (must match the existing install)
+  --env-file PATH      Advanced: override the environment file
+  --compose-file PATH  Advanced: override the Compose file
+  --no-color           Disable ANSI colour (NO_COLOR is also honoured)
+  --quiet              Only errors and requested output
+  --json               Machine-readable output where supported
+  --yes                Skip non-destructive confirmations
+  --dry-run            Show actions without changing state
+  -h, --help           Show help
+  --version            Print the CLI version
+
+Common examples:
+  sentinelforge status
+  sentinelforge logs backend --tail 100 --no-follow
+  sentinelforge update --check
+  sentinelforge backup --backup-dir "$HOME/sentinelforge-backups"
+  sentinelforge restore "$HOME/sentinelforge-backups/REPLACE.dump" --yes
+  sentinelforge uninstall
+  sentinelforge uninstall --purge-data
+
+Data safety:
+  * stop and uninstall preserve PostgreSQL/Redis volumes and .env by default.
+  * restore and uninstall --purge-data require explicit confirmation.
+  * Kubernetes resources and PVCs are never modified by this CLI.
+  * Secret values are never printed; logs are redacted before display.
+
+Exit codes:
+  0 success, 1 runtime/health failure, 2 usage error,
+  3 not installed/missing configuration, 4 cancelled by the user.
+
+Full documentation: docs/cli.md
+EOF
+}
+
+usage_for() {
+    case "$1" in
+        install)
+            cat <<'EOF'
+Usage: sentinelforge install [installer options]
+
+Delegates to the audited scripts/install.sh installer. It reuses an existing
+.env and data volumes, and refuses to regenerate secrets when data exists
+without configuration.
+
+Installer options include:
+  --port PORT          Public gateway port (default: 8080)
+  --bind ADDRESS       Host bind address (default: 127.0.0.1)
+  --tag TAG            Backend/frontend image tag
+  --skip-pull          Use locally built images
+  --skip-migrations    Advanced: do not run Alembic migrations
+
+Run "sentinelforge install --help" for the complete list.
+EOF
+            ;;
+        start)
+            cat <<'EOF'
+Usage: sentinelforge start [options]
+
+Starts stopped containers with "docker compose up -d --remove-orphans" and
+waits for PostgreSQL, Redis, backend, frontend and gateway health. It does not
+run database migrations; use "install" or "update" for schema changes.
+
+Options:
+  --timeout SECONDS    Health timeout (default: 240)
+  --no-http            Skip HTTP routing verification
+  --dry-run            Print the action without changing state
+  -h, --help           Show this help
+EOF
+            ;;
+        stop)
+            cat <<'EOF'
+Usage: sentinelforge stop [options]
+
+Stops containers without removing them. Volumes, .env and all data are kept.
+
+Options:
+  --timeout SECONDS    Compose stop timeout (default: 15)
+  --dry-run            Print the action without changing state
+  -h, --help           Show this help
+EOF
+            ;;
+        restart)
+            cat <<'EOF'
+Usage: sentinelforge restart [service ...] [options]
+
+Restarts all services, or only the named services. Volumes and configuration
+are never removed. Health is verified unless --no-wait is supplied.
+
+Services: gateway, frontend, backend, postgres, redis
+
+Options:
+  --timeout SECONDS    Compose restart timeout (default: 15)
+  --no-wait            Do not wait for health after restarting
+  --no-http            Skip HTTP routing verification
+  --dry-run            Print the action without changing state
+  -h, --help           Show this help
+EOF
+            ;;
+        status)
+            cat <<'EOF'
+Usage: sentinelforge status [options]
+
+Shows container state, health, published ports, URL and data-volume status.
+Exits non-zero if a required service is missing or unhealthy.
+
+Options:
+  --json               Emit a stable machine-readable object
+  --no-http            Skip HTTP probes
+  -h, --help           Show this help
+EOF
+            ;;
+        logs)
+            cat <<'EOF'
+Usage: sentinelforge logs [service] [options]
+
+Shows service logs with known secrets and credential-shaped text redacted.
+Without a service, logs from all services are shown. Follow mode is enabled
+when stdout is a terminal.
+
+Services: gateway, frontend, backend, postgres, redis, migrate
+
+Options:
+  --tail N             Number of lines (default: 100)
+  --since DURATION     Docker duration, for example 10m or 2026-01-01T00:00:00
+  --no-follow          Do not stream; print the requested lines and exit
+  --follow             Stream even when stdout is not a terminal
+  -h, --help           Show this help
+EOF
+            ;;
+        update)
+            cat <<'EOF'
+Usage: sentinelforge update [options]
+
+Safely pulls newer application images, creates a pre-update backup, runs
+forward Alembic migrations, recreates the stack and verifies health.
+
+Options:
+  --tag TAG            Update backend/frontend to TAG (also updates .env)
+  --check              Report whether newer images are available; do not deploy
+  --yes                Skip the update confirmation
+  --no-backup          Do not create a pre-update backup (not recommended)
+  --skip-migrations    Advanced: do not run Alembic migrations
+  --timeout SECONDS    Health timeout (default: 240)
+  --no-http            Skip HTTP routing verification
+  --dry-run            Print the plan without pulling or changing state
+  -h, --help           Show this help
+
+Database migrations are forward-only. If a release changes the schema
+incompatibly, restore the pre-update backup before rolling back.
+EOF
+            ;;
+        backup)
+            cat <<'EOF'
+Usage: sentinelforge backup [options]
+
+Creates a custom-format PostgreSQL dump, a configuration archive and a
+non-secret manifest. Files are mode 0600 in a mode 0700 directory. File
+contents are never printed.
+
+Options:
+  --backup-dir PATH    Backup directory (default: ~/sentinelforge-backups)
+  --no-config          Do not include the configuration archive
+  --dry-run            Print what would be created
+  -h, --help           Show this help
+
+Backups contain sensitive data. Encrypt them before storing or transferring.
+EOF
+            ;;
+        restore)
+            cat <<'EOF'
+Usage: sentinelforge restore <dump> [options]
+
+Restores a custom-format pg_dump created by "sentinelforge backup". This
+overwrites the current schema and data. A safety backup is created first and
+application containers are stopped during the restore. Volumes are never
+deleted.
+
+Options:
+  --yes                Confirm the restore (for automation)
+  --no-safety-backup   Do not create a pre-restore backup (not recommended)
+  --skip-migrations    Do not run Alembic after restoring
+  --timeout SECONDS    Health timeout (default: 240)
+  --no-http            Skip HTTP routing verification
+  --dry-run            Print the plan without changing state
+  -h, --help           Show this help
+EOF
+            ;;
+        uninstall)
+            cat <<'EOF'
+Usage: sentinelforge uninstall [options]
+
+Removes application containers and the Compose network. By default it keeps
+PostgreSQL/Redis volumes, .env and the installation directory. It never
+touches Kubernetes resources or PVCs.
+
+Options:
+  --purge-data         ALSO delete PostgreSQL/Redis volumes. Requires typing
+                       "DELETE DATA"; --yes does not bypass this confirmation.
+  --yes                Skip the non-destructive uninstall confirmation
+  --dry-run            Show what would happen without changing anything
+  -h, --help           Show this help
+
+To reinstall with the same data afterwards:
+  sentinelforge install
+EOF
+            ;;
+        doctor)
+            cat <<'EOF'
+Usage: sentinelforge doctor
+
+Runs read-only checks: Docker CLI, Compose v2, daemon, disk space, installation
+permissions, required environment keys, container health and HTTP routing.
+Exits 0 if all checks pass, 1 otherwise.
+EOF
+            ;;
+        version)
+            cat <<'EOF'
+Usage: sentinelforge version [--json]
+
+Prints the CLI version, installer marker, installation directory, project,
+image references and Docker Compose version. Secret values are never printed.
+EOF
+            ;;
+        *)
+            usage
+            ;;
+    esac
+}
+
+# ------------------------------------------------------------------------------
+# Argument parsing
+# ------------------------------------------------------------------------------
+parse_global_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dir)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--dir requires a path"
+                INSTALL_DIR="$2"
+                shift 2
+                ;;
+            --dir=*)
+                INSTALL_DIR="${1#*=}"
+                [[ -n "$INSTALL_DIR" ]] || die_usage "--dir requires a path"
+                shift
+                ;;
+            --project-name)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--project-name requires a value"
+                PROJECT_OVERRIDE="$2"
+                PROJECT_SET=true
+                shift 2
+                ;;
+            --project-name=*)
+                PROJECT_OVERRIDE="${1#*=}"
+                PROJECT_SET=true
+                shift
+                ;;
+            --env-file)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--env-file requires a path"
+                ENV_FILE_OVERRIDE="$2"
+                shift 2
+                ;;
+            --env-file=*)
+                ENV_FILE_OVERRIDE="${1#*=}"
+                shift
+                ;;
+            --compose-file)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--compose-file requires a path"
+                COMPOSE_FILE_OVERRIDE="$2"
+                shift 2
+                ;;
+            --compose-file=*)
+                COMPOSE_FILE_OVERRIDE="${1#*=}"
+                shift
+                ;;
+            --no-color)
+                RED=""
+                GREEN=""
+                YELLOW=""
+                BLUE=""
+                CYAN=""
+                BOLD=""
+                NC=""
+                shift
+                ;;
+            --quiet|-q)
+                QUIET=true
+                shift
+                ;;
+            --json)
+                JSON_OUTPUT=true
+                shift
+                ;;
+            --yes|-y)
+                ASSUME_YES=true
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            --version)
+                COMMAND="version"
+                shift
+                return 0
+                ;;
+            -h|--help)
+                COMMAND="help"
+                shift
+                return 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                die_usage "Unknown global option: $1"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    if [[ $# -gt 0 ]]; then
+        COMMAND="$1"
+        shift
+    else
+        COMMAND="help"
+    fi
+    COMMAND_ARGS=("$@")
+}
+
+# Allow global options to appear after the command as well as before it.
+extract_command_globals() {
+    local -a remaining=()
+    while [[ ${#COMMAND_ARGS[@]} -gt 0 ]]; do
+        case "${COMMAND_ARGS[0]}" in
+            --dir)
+                [[ ${#COMMAND_ARGS[@]} -ge 2 && -n "${COMMAND_ARGS[1]}" ]] || die_usage "--dir requires a path"
+                INSTALL_DIR="${COMMAND_ARGS[1]}"
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:2}")
+                ;;
+            --dir=*)
+                INSTALL_DIR="${COMMAND_ARGS[0]#*=}"
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --project-name)
+                [[ ${#COMMAND_ARGS[@]} -ge 2 && -n "${COMMAND_ARGS[1]}" ]] || die_usage "--project-name requires a value"
+                PROJECT_OVERRIDE="${COMMAND_ARGS[1]}"
+                PROJECT_SET=true
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:2}")
+                ;;
+            --project-name=*)
+                PROJECT_OVERRIDE="${COMMAND_ARGS[0]#*=}"
+                PROJECT_SET=true
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --env-file)
+                [[ ${#COMMAND_ARGS[@]} -ge 2 && -n "${COMMAND_ARGS[1]}" ]] || die_usage "--env-file requires a path"
+                ENV_FILE_OVERRIDE="${COMMAND_ARGS[1]}"
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:2}")
+                ;;
+            --env-file=*)
+                ENV_FILE_OVERRIDE="${COMMAND_ARGS[0]#*=}"
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --compose-file)
+                [[ ${#COMMAND_ARGS[@]} -ge 2 && -n "${COMMAND_ARGS[1]}" ]] || die_usage "--compose-file requires a path"
+                COMPOSE_FILE_OVERRIDE="${COMMAND_ARGS[1]}"
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:2}")
+                ;;
+            --compose-file=*)
+                COMPOSE_FILE_OVERRIDE="${COMMAND_ARGS[0]#*=}"
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --no-color)
+                RED=""
+                GREEN=""
+                YELLOW=""
+                BLUE=""
+                CYAN=""
+                BOLD=""
+                NC=""
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --quiet|-q)
+                QUIET=true
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --json)
+                JSON_OUTPUT=true
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --yes|-y)
+                ASSUME_YES=true
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            --dry-run)
+                DRY_RUN=true
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+            *)
+                remaining+=("${COMMAND_ARGS[0]}")
+                COMMAND_ARGS=("${COMMAND_ARGS[@]:1}")
+                ;;
+        esac
+    done
+    if [[ ${#remaining[@]} -gt 0 ]]; then
+        COMMAND_ARGS=("${remaining[@]}")
+    else
+        COMMAND_ARGS=()
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Environment and configuration
+# ------------------------------------------------------------------------------
+ensure_env_permissions() {
+    local mode
+    mode=$(file_mode "$ENV_FILE")
+    if [[ "$mode" != "600" ]]; then
+        log_warn "Environment file permissions are ${mode:-unknown}; tightening to 0600."
+        chmod 600 "$ENV_FILE" 2>/dev/null \
+            || die "Unable to set permissions 0600 on ${ENV_FILE}. Fix ownership and re-run."
+    fi
+}
+
+validate_env() {
+    local require_images="${1:-true}"
+    local user password database jwt algorithm access_minutes refresh_days
+    local project_value port_value bind_value backend frontend gateway
+    local password_lc jwt_lc
+
+    [[ -f "$ENV_FILE" ]] || die_not_installed "Environment file not found: ${ENV_FILE}"
+
+    user=$(env_value "$ENV_FILE" POSTGRES_USER)
+    password=$(env_value "$ENV_FILE" POSTGRES_PASSWORD)
+    database=$(env_value "$ENV_FILE" POSTGRES_DB)
+    jwt=$(env_value "$ENV_FILE" JWT_SECRET_KEY)
+    algorithm=$(env_value "$ENV_FILE" JWT_ALGORITHM)
+    access_minutes=$(env_value "$ENV_FILE" ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_days=$(env_value "$ENV_FILE" REFRESH_TOKEN_EXPIRE_DAYS)
+    project_value=$(env_value "$ENV_FILE" COMPOSE_PROJECT_NAME)
+    port_value=$(env_value "$ENV_FILE" SENTINELFORGE_PORT)
+    bind_value=$(env_value "$ENV_FILE" SENTINELFORGE_BIND)
+    backend=$(env_value "$ENV_FILE" SENTINELFORGE_BACKEND_IMAGE)
+    frontend=$(env_value "$ENV_FILE" SENTINELFORGE_FRONTEND_IMAGE)
+    gateway=$(env_value "$ENV_FILE" SENTINELFORGE_GATEWAY_IMAGE)
+
+    [[ -n "$user" ]] || die "Configuration is incomplete: POSTGRES_USER is missing."
+    [[ "$user" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] \
+        || die "Configuration is invalid: POSTGRES_USER is not a valid identifier."
+
+    [[ -n "$password" ]] || die "Configuration is incomplete: POSTGRES_PASSWORD is missing."
+    [[ "$password" =~ ^[A-Za-z0-9._~-]+$ ]] \
+        || die "Configuration is invalid: POSTGRES_PASSWORD must contain only URL-safe characters."
+    if (( ${#password} < 32 )); then
+        die "Configuration is invalid: POSTGRES_PASSWORD must be at least 32 characters."
+    fi
+    password_lc=$(printf '%s' "$password" | tr '[:upper:]' '[:lower:]')
+    case "$password_lc" in
+        *change*|*sentinelforge*|*replace_with*)
+            die "Configuration is invalid: POSTGRES_PASSWORD still contains a placeholder value."
+            ;;
+    esac
+
+    [[ -n "$database" ]] || die "Configuration is incomplete: POSTGRES_DB is missing."
+    [[ "$database" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] \
+        || die "Configuration is invalid: POSTGRES_DB is not a valid identifier."
+
+    [[ -n "$jwt" ]] || die "Configuration is incomplete: JWT_SECRET_KEY is missing."
+    [[ "$jwt" =~ ^[A-Za-z0-9._~-]+$ ]] \
+        || die "Configuration is invalid: JWT_SECRET_KEY must contain only URL-safe characters."
+    jwt_lc=$(printf '%s' "$jwt" | tr '[:upper:]' '[:lower:]')
+    case "$jwt_lc" in
+        *change_this*|*replace_with*|*changeme*)
+            die "Configuration is invalid: JWT_SECRET_KEY still contains a placeholder value."
+            ;;
+    esac
+    if (( ${#jwt} < 32 )); then
+        die "Configuration is invalid: JWT_SECRET_KEY must be at least 32 characters."
+    fi
+
+    [[ -z "$algorithm" || "$algorithm" == "HS256" ]] \
+        || log_warn "JWT_ALGORITHM is '${algorithm}'; HS256 is the tested value."
+    [[ -z "$access_minutes" || "$access_minutes" =~ ^[0-9]+$ ]] \
+        || die "Configuration is invalid: ACCESS_TOKEN_EXPIRE_MINUTES must be numeric."
+    [[ -z "$refresh_days" || "$refresh_days" =~ ^[0-9]+$ ]] \
+        || die "Configuration is invalid: REFRESH_TOKEN_EXPIRE_DAYS must be numeric."
+
+    [[ -n "$project_value" ]] || die "Configuration is incomplete: COMPOSE_PROJECT_NAME is missing."
+    is_valid_project "$project_value" \
+        || die "Configuration is invalid: COMPOSE_PROJECT_NAME is invalid."
+
+    if [[ "$PROJECT_SET" == "true" && -n "$PROJECT_OVERRIDE" && "$PROJECT_OVERRIDE" != "$project_value" ]]; then
+        die "This installation already uses project '${project_value}'. Changing it would orphan its volumes. Refusing to continue."
+    fi
+    if [[ "$PROJECT_SET" == "true" && -z "$PROJECT_OVERRIDE" ]]; then
+        die "Configuration is invalid: --project-name requires a value."
+    fi
+    PROJECT="$project_value"
+
+    [[ -n "$port_value" ]] || die "Configuration is incomplete: SENTINELFORGE_PORT is missing."
+    is_valid_port "$port_value" || die "Configuration is invalid: SENTINELFORGE_PORT is invalid."
+    PORT="$port_value"
+
+    [[ -n "$bind_value" ]] || die "Configuration is incomplete: SENTINELFORGE_BIND is missing."
+    is_valid_ipv4 "$bind_value" || die "Configuration is invalid: SENTINELFORGE_BIND is invalid."
+    BIND_ADDRESS="$bind_value"
+
+    if [[ "$require_images" == "true" ]]; then
+        [[ -n "$backend" && -n "$frontend" && -n "$gateway" ]] \
+            || die "Configuration is incomplete: container image references are missing."
+        local image
+        for image in "$backend" "$frontend" "$gateway"; do
+            [[ "$image" =~ ^[A-Za-z0-9._/:@-]+$ ]] \
+                || die "Configuration is invalid: a container image reference contains unsupported characters."
+        done
+    fi
+
+    POSTGRES_USER="$user"
+    POSTGRES_PASSWORD="$password"
+    POSTGRES_DB="$database"
+    JWT_SECRET_KEY="$jwt"
+    BACKEND_IMAGE="$backend"
+    FRONTEND_IMAGE="$frontend"
+    GATEWAY_IMAGE="$gateway"
+}
+
+load_config() {
+    local require_images="${1:-true}"
+    local fix_permissions="${2:-true}"
+
+    [[ -d "$INSTALL_DIR" ]] \
+        || die_not_installed "SentinelForge is not installed at ${INSTALL_DIR}."
+    [[ -f "$ENV_FILE" ]] \
+        || die_not_installed "Environment file not found: ${ENV_FILE}"
+    [[ -f "$COMPOSE_FILE" ]] \
+        || die_not_installed "Compose file not found: ${COMPOSE_FILE}"
+
+    if [[ "$fix_permissions" == "true" ]]; then
+        ensure_env_permissions
+    else
+        local mode
+        mode=$(file_mode "$ENV_FILE")
+        if [[ "$mode" != "600" ]]; then
+            log_warn "Environment file permissions are ${mode:-unknown}; expected 0600."
+        fi
+    fi
+    validate_env "$require_images"
+}
+
+set_env_value() {
+    local file="$1" key="$2" value="$3" tmp_file
+    tmp_file=$(mktemp "${file}.XXXXXX") || return 1
+    chmod 600 "$tmp_file"
+    if ! awk -v k="$key" -v v="$value" '
+        BEGIN { done = 0 }
+        index($0, k "=") == 1 { print k "=" v; done = 1; next }
+        { print }
+        END { if (!done) print k "=" v }
+    ' "$file" > "$tmp_file"; then
+        rm -f "$tmp_file"
+        return 1
+    fi
+    mv -f "$tmp_file" "$file"
+    chmod 600 "$file"
+}
+
+restore_env_value() {
+    local key="$1" value="$2"
+    set_env_value "$ENV_FILE" "$key" "$value" \
+        || log_warn "Unable to restore ${key} in ${ENV_FILE}. Restore it manually from your backup."
+}
+
+sanitize_compose_environment() {
+    # Docker Compose gives ambient shell variables precedence over --env-file.
+    # Remove conflicting values so the validated installation .env is the only
+    # source of truth. CLI options were captured before this point.
+    unset POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB \
+        JWT_SECRET_KEY JWT_ALGORITHM \
+        ACCESS_TOKEN_EXPIRE_MINUTES REFRESH_TOKEN_EXPIRE_DAYS \
+        SENTINELFORGE_BACKEND_IMAGE SENTINELFORGE_FRONTEND_IMAGE \
+        SENTINELFORGE_GATEWAY_IMAGE SENTINELFORGE_PORT SENTINELFORGE_BIND \
+        COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_PROFILES COMPOSE_ENV_FILES
+}
+
+# ------------------------------------------------------------------------------
+# Docker and Compose
+# ------------------------------------------------------------------------------
+detect_os() {
+    local kernel arch
+    kernel=$(uname -s 2>/dev/null || printf 'unknown')
+    arch=$(uname -m 2>/dev/null || printf 'unknown')
+
+    case "$kernel" in
+        Linux) OS_FAMILY="linux" ;;
+        Darwin) OS_FAMILY="darwin" ;;
+        MINGW*|MSYS*|CYGWIN*)
+            die "Windows shells are not supported. Run ${CLI_NAME} inside WSL2 (Ubuntu) or on Linux/macOS."
+            ;;
+        *)
+            die "Unsupported operating system: ${kernel}. Supported: Linux, macOS and WSL2."
+            ;;
+    esac
+
+    case "$arch" in
+        x86_64|amd64) ;;
+        aarch64|arm64) log_warn "Published SentinelForge images are currently amd64-only; this arm64 host may use emulation." ;;
+        *) log_warn "Architecture '${arch}' is untested with the published images." ;;
+    esac
+}
+
+require_docker() {
+    detect_os
+
+    command -v docker >/dev/null 2>&1 \
+        || die "Docker is not installed. Install Docker Engine or Docker Desktop and re-run."
+
+    local compose_version compose_major
+    if compose_version=$(docker compose version --short 2>/dev/null); then
+        :
+    elif compose_version=$(docker compose version 2>/dev/null | head -n 1); then
+        :
+    else
+        if command -v docker-compose >/dev/null 2>&1; then
+            die "Docker Compose v1 was found. SentinelForge requires the Docker Compose v2 plugin ('docker compose')."
+        fi
+        die "Docker Compose v2 is not available. Install the Compose plugin and re-run."
+    fi
+
+    compose_major=$(printf '%s' "$compose_version" | sed -n -e 's/^\([0-9][0-9]*\).*/\1/p' -e 's/.*[vV]\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [[ -n "$compose_major" ]] && (( compose_major < COMPOSE_MIN_MAJOR )); then
+        die "Docker Compose ${compose_version} is too old. Version 2 or newer is required."
+    fi
+
+    docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 \
+        || die "The Docker daemon is not running or not reachable. Start Docker and ensure your user can access it."
+}
+
+compose() {
+    docker compose \
+        --project-directory "$INSTALL_DIR" \
+        --env-file "$ENV_FILE" \
+        --project-name "$PROJECT" \
+        -f "$COMPOSE_FILE" \
+        "$@"
+}
+
+# ------------------------------------------------------------------------------
+# Secret redaction
+# ------------------------------------------------------------------------------
+build_redaction_script() {
+    local secret key
+    REDACTION_SCRIPT="${TMP_WORK}/redact.sed"
+    : > "$REDACTION_SCRIPT"
+    chmod 600 "$REDACTION_SCRIPT"
+
+    if [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]]; then
+        for key in POSTGRES_PASSWORD JWT_SECRET_KEY; do
+            secret=$(env_value "$ENV_FILE" "$key" 2>/dev/null || true)
+            if [[ -n "$secret" ]]; then
+                printf 's|%s|[REDACTED]|g\n' "$secret" >> "$REDACTION_SCRIPT"
+            fi
+        done
+    fi
+
+    cat >> "$REDACTION_SCRIPT" <<'SED'
+s#postgresql\+asyncpg://[^@[:space:]]*@#postgresql+asyncpg://[REDACTED]@#g
+s#postgresql://[^@[:space:]]*@#postgresql://[REDACTED]@#g
+s#[Bb]earer[[:space:]][[:space:]]*[A-Za-z0-9._~+/=-]*#Bearer [REDACTED]#g
+s#[Pp]assword[=:][[:space:]]*[^[:space:]]*#password=[REDACTED]#g
+s#[Ss]ecret[=:][[:space:]]*[^[:space:]]*#secret=[REDACTED]#g
+s#[Tt]oken[=:][[:space:]]*[^[:space:]]*#token=[REDACTED]#g
+s#[Aa]uthorization:[[:space:]]*[^[:space:]]*#authorization: [REDACTED]#g
+SED
+}
+
+redact_stream() {
+    [[ -n "$REDACTION_SCRIPT" && -f "$REDACTION_SCRIPT" ]] || build_redaction_script
+    if ! sed -E -f "$REDACTION_SCRIPT"; then
+        printf '%s\n' "[log redaction failed; output suppressed]" >&2
+        return 1
+    fi
+}
+
+redact_file() {
+    local file="$1"
+    [[ -f "$file" ]] || return 0
+    redact_stream < "$file"
+}
+
+run_compose() {
+    local log_file="${TMP_WORK}/compose.log" status
+    build_redaction_script
+
+    if compose "$@" >"$log_file" 2>&1; then
+        if [[ "$QUIET" != "true" ]]; then
+            redact_file "$log_file"
+        fi
+        return 0
+    else
+        status=$?
+        log_error "Docker Compose command failed: compose $*"
+        redact_file "$log_file" >&2
+        return "$status"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Health and HTTP verification
+# ------------------------------------------------------------------------------
+service_container() {
+    compose ps -q "$1" 2>/dev/null | head -n 1 || true
+}
+
+service_state() {
+    local service="$1" container_id state
+    container_id=$(service_container "$service")
+    if [[ -z "$container_id" ]]; then
+        printf 'missing|missing'
+        return 0
+    fi
+    state=$(docker inspect --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container_id" 2>/dev/null || true)
+    if [[ -z "$state" ]]; then
+        printf 'unknown|unknown'
+    else
+        printf '%s' "$state"
+    fi
+}
+
+service_ports() {
+    local service="$1" container_id ports
+    container_id=$(service_container "$service")
+    if [[ -z "$container_id" ]]; then
+        printf '-'
+        return 0
+    fi
+    ports=$(docker inspect --format '{{range $p, $conf := .NetworkSettings.Ports}}{{if $conf}}{{(index $conf 0).HostIp}}:{{(index $conf 0).HostPort}}->{{$p}} {{end}}{{end}}' "$container_id" 2>/dev/null | tr -d '\r' || true)
+    if [[ -z "$ports" ]]; then
+        printf '-'
+    else
+        printf '%s' "$ports"
+    fi
+}
+
+show_service_logs() {
+    local service="$1" log_file="${TMP_WORK}/service-${service}.log"
+    printf '\n--- last 50 log lines: %s (secrets redacted) ---\n' "$service" >&2
+    compose logs --no-color --tail=50 "$service" >"$log_file" 2>&1 || true
+    redact_file "$log_file" >&2 || true
+    printf '%s\n' "--- end of logs ---" >&2
+}
+
+wait_for_health() {
+    local service="$1" timeout="${2:-$HEALTH_TIMEOUT}" elapsed=0 state health
+    log_info "Waiting for ${service} to become healthy..."
+
+    while :; do
+        IFS='|' read -r state health <<< "$(service_state "$service")"
+        case "$state|$health" in
+            "running|healthy"|"running|none")
+                log_success "${service} is healthy."
+                return 0
+                ;;
+            "exited|"*|"dead|"*)
+                show_service_logs "$service"
+                die "${service} stopped unexpectedly. Inspect logs with: ${CLI_NAME} logs ${service}"
+                ;;
+        esac
+
+        if (( elapsed >= timeout )); then
+            show_service_logs "$service"
+            die "Timed out after ${timeout}s waiting for ${service} to become healthy."
+        fi
+        sleep "$POLL_INTERVAL"
+        elapsed=$((elapsed + POLL_INTERVAL))
+    done
+}
+
+wait_for_stack_health() {
+    local timeout="$1"
+    local service
+    for service in "${REQUIRED_SERVICES[@]}"; do
+        wait_for_health "$service" "$timeout"
+    done
+}
+
+local_url_host() {
+    case "$BIND_ADDRESS" in
+        0.0.0.0|127.0.0.1) printf 'localhost' ;;
+        *) printf '%s' "$BIND_ADDRESS" ;;
+    esac
+}
+
+app_url() {
+    printf 'http://%s:%s' "$(local_url_host)" "$PORT" # NOSONAR local gateway URL
+}
+
+http_code() {
+    local url="$1" method="${2:-GET}" body="${3:-}"
+    if [[ "$method" == "POST" ]]; then
+        curl -sS -o /dev/null -w '%{http_code}' --max-time 8 \
+            -X POST -H 'Content-Type: application/json' -d "$body" "$url" 2>/dev/null || true
+    else
+        curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "$url" 2>/dev/null || true
+    fi
+}
+
+verify_routing() {
+    if [[ "$NO_HTTP" == "true" ]]; then
+        log_warn "Skipping HTTP routing verification (--no-http)."
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        log_warn "curl is not installed; skipping HTTP routing verification."
+        return 0
+    fi
+
+    local base_url elapsed code
+    base_url=$(app_url)
+
+    log_info "Verifying gateway, frontend and API routing..."
+    elapsed=0
+    while :; do
+        code=$(http_code "${base_url}/healthz")
+        [[ "$code" == "200" ]] && break
+        if (( elapsed >= VERIFY_TIMEOUT )); then
+            show_service_logs gateway
+            die "Gateway did not respond at ${base_url}/healthz (last status: ${code:-none})."
+        fi
+        sleep "$POLL_INTERVAL"
+        elapsed=$((elapsed + POLL_INTERVAL))
+    done
+    log_success "Gateway health endpoint responded."
+
+    elapsed=0
+    while :; do
+        code=$(http_code "${base_url}/")
+        case "$code" in
+            200|301|302|303|307|308) break ;;
+        esac
+        if (( elapsed >= VERIFY_TIMEOUT )); then
+            show_service_logs frontend
+            die "Frontend did not respond through the gateway (last status: ${code:-none})."
+        fi
+        sleep "$POLL_INTERVAL"
+        elapsed=$((elapsed + POLL_INTERVAL))
+    done
+    log_success "Frontend is reachable."
+
+    elapsed=0
+    while :; do
+        code=$(http_code "${base_url}/api/v1/auth/login" POST '{}')
+        if [[ "$code" =~ ^4[0-9][0-9]$ && "$code" != "404" ]]; then
+            break
+        fi
+        if (( elapsed >= VERIFY_TIMEOUT )); then
+            show_service_logs gateway
+            show_service_logs backend
+            die "API routing check failed: POST /api/v1/auth/login returned ${code:-none} (expected a 4xx validation response)."
+        fi
+        sleep "$POLL_INTERVAL"
+        elapsed=$((elapsed + POLL_INTERVAL))
+    done
+    log_success "API routing through the gateway is working."
+}
+
+print_url_summary() {
+    local url
+    url=$(app_url)
+    cat <<EOF
+
+${GREEN}${BOLD}SentinelForge is running.${NC}
+
+  Application URL : ${BOLD}${url}${NC}
+  API base URL    : ${url}/api/v1
+  Installation    : ${INSTALL_DIR}
+  Configuration   : ${ENV_FILE} (mode 0600; secret values are not displayed)
+
+  PostgreSQL and Redis are internal-only and are not reachable from the host.
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Locking
+# ------------------------------------------------------------------------------
+acquire_lock() {
+    local lock_file="${INSTALL_DIR}/.install.lock"
+
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$lock_file"
+        chmod 600 "$lock_file" 2>/dev/null || true
+        if ! flock -n 9; then
+            die "Another SentinelForge operation is already running (lock: ${lock_file})."
+        fi
+        LOCK_ACQUIRED=true
+        return 0
+    fi
+
+    LOCK_DIR="${INSTALL_DIR}/.install.lock.d"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        local existing_pid=""
+        existing_pid=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
+        if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+            die "Another SentinelForge operation is already running (pid ${existing_pid})."
+        fi
+        rm -rf "$LOCK_DIR"
+        mkdir "$LOCK_DIR" || die "Unable to acquire the installation lock."
+    fi
+    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+    chmod 600 "${LOCK_DIR}/pid" 2>/dev/null || true
+    LOCK_ACQUIRED=true
+}
+
+# ------------------------------------------------------------------------------
+# Commands
+# ------------------------------------------------------------------------------
+find_install_script() {
+    local candidate
+    for candidate in \
+        "${SENTINELFORGE_INSTALL_SCRIPT:-}" \
+        "${SCRIPT_DIR:+${SCRIPT_DIR}/install.sh}" \
+        "${DATA_DIR}/scripts/install.sh" \
+        "${DATA_DIR}/install.sh" \
+        "${INSTALL_DIR}/install.sh"; do
+        if [[ -n "$candidate" && -f "$candidate" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+cmd_install() {
+    local installer status
+    local -a args=(--dir "$INSTALL_DIR")
+
+    if [[ ${#COMMAND_ARGS[@]} -gt 0 ]]; then
+        case "${COMMAND_ARGS[0]}" in
+            -h|--help)
+                usage_for install
+                return 0
+                ;;
+        esac
+    fi
+
+    installer=$(find_install_script) || {
+        die "Installer script not found. Run from a Git checkout, install the CLI with scripts/install-cli.sh, or use: curl -fsSL https://raw.githubusercontent.com/${REPO_SLUG}/${REPO_REF}/scripts/install.sh | bash"
+    }
+
+    if [[ "$PROJECT_SET" == "true" && -n "$PROJECT_OVERRIDE" ]]; then
+        args+=(--project-name "$PROJECT_OVERRIDE")
+    fi
+    if [[ ${#COMMAND_ARGS[@]} -gt 0 ]]; then
+        args+=("${COMMAND_ARGS[@]}")
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would execute: bash ${installer} ${args[*]}"
+        return 0
+    fi
+
+    log_info "Delegating to ${installer}"
+    set +e
+    bash "$installer" "${args[@]}"
+    status=$?
+    set -e
+    return "$status"
+}
+
+cmd_start() {
+    local timeout="$HEALTH_TIMEOUT"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --timeout)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--timeout requires seconds"
+                timeout="$2"
+                shift 2
+                ;;
+            --timeout=*) timeout="${1#*=}"; shift ;;
+            --no-http) NO_HTTP=true; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            -h|--help) usage_for start; return 0 ;;
+            *) die_usage "Unknown start option: $1" ;;
+        esac
+    done
+    [[ "$timeout" =~ ^[1-9][0-9]{0,3}$ ]] || die_usage "Invalid --timeout: expected seconds"
+
+    require_docker
+    load_config true
+    acquire_lock
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would run: docker compose ... up -d --remove-orphans"
+        log_info "Dry run: would wait for ${REQUIRED_SERVICES[*]} health."
+        return 0
+    fi
+
+    log_step "Starting SentinelForge"
+    if ! run_compose up -d --remove-orphans; then
+        die "Unable to start the stack. Inspect logs with: ${CLI_NAME} logs"
+    fi
+    wait_for_stack_health "$timeout"
+    verify_routing
+    print_url_summary
+    log_success "SentinelForge started successfully."
+}
+
+cmd_stop() {
+    local timeout="$STOP_TIMEOUT"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --timeout)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--timeout requires seconds"
+                timeout="$2"
+                shift 2
+                ;;
+            --timeout=*) timeout="${1#*=}"; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            -h|--help) usage_for stop; return 0 ;;
+            *) die_usage "Unknown stop option: $1" ;;
+        esac
+    done
+    [[ "$timeout" =~ ^[1-9][0-9]{0,3}$ ]] || die_usage "Invalid --timeout: expected seconds"
+
+    require_docker
+    load_config false
+    acquire_lock
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would run: docker compose ... stop --timeout ${timeout}"
+        return 0
+    fi
+
+    log_step "Stopping SentinelForge"
+    if ! run_compose stop --timeout "$timeout"; then
+        die "Unable to stop the stack cleanly. Inspect status with: ${CLI_NAME} status"
+    fi
+    log_success "Containers stopped. Volumes, .env and all data were preserved."
+}
+
+cmd_restart() {
+    local timeout="$STOP_TIMEOUT"
+    local -a services=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --timeout)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--timeout requires seconds"
+                timeout="$2"
+                shift 2
+                ;;
+            --timeout=*) timeout="${1#*=}"; shift ;;
+            --no-wait) NO_WAIT=true; shift ;;
+            --no-http) NO_HTTP=true; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            -h|--help) usage_for restart; return 0 ;;
+            -*)
+                die_usage "Unknown restart option: $1"
+                ;;
+            *)
+                is_valid_service "$1" || die_usage "Unknown service: $1 (expected: ${ALL_SERVICES[*]})"
+                services+=("$1")
+                shift
+                ;;
+        esac
+    done
+    [[ "$timeout" =~ ^[1-9][0-9]{0,3}$ ]] || die_usage "Invalid --timeout: expected seconds"
+
+    require_docker
+    load_config false
+    acquire_lock
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would run: docker compose ... restart --timeout ${timeout} ${services[*]:-}"
+        return 0
+    fi
+
+    log_step "Restarting SentinelForge"
+    if [[ ${#services[@]} -eq 0 ]]; then
+        if ! run_compose restart --timeout "$timeout"; then
+            die "Unable to restart the stack."
+        fi
+        services=("${REQUIRED_SERVICES[@]}")
+    else
+        if ! run_compose restart --timeout "$timeout" "${services[@]}"; then
+            die "Unable to restart the selected services."
+        fi
+    fi
+
+    if [[ "$NO_WAIT" != "true" ]]; then
+        local service
+        for service in "${services[@]}"; do
+            wait_for_health "$service" "$HEALTH_TIMEOUT"
+        done
+        verify_routing
+    fi
+    print_url_summary
+    log_success "Restart completed."
+}
+
+cmd_status() {
+    local no_http="$NO_HTTP" json="$JSON_OUTPUT"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json=true; shift ;;
+            --no-http) no_http=true; shift ;;
+            -h|--help) usage_for status; return 0 ;;
+            *) die_usage "Unknown status option: $1" ;;
+        esac
+    done
+
+    require_docker
+    load_config true
+
+    local service state health ports url volumes unhealthy=0 first=1
+    local http_gateway="000" http_frontend="000" http_api="000"
+    url=$(app_url)
+    volumes=$(docker volume ls --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Name}}' 2>/dev/null | tr '\n' ' ' || true)
+
+    if [[ "$no_http" != "true" ]] && command -v curl >/dev/null 2>&1; then
+        http_gateway=$(http_code "${url}/healthz")
+        http_frontend=$(http_code "${url}/")
+        http_api=$(http_code "${url}/api/v1/auth/login" POST '{}')
+    fi
+    http_gateway=${http_gateway:-000}
+    http_frontend=${http_frontend:-000}
+    http_api=${http_api:-000}
+
+    if [[ "$json" == "true" ]]; then
+        QUIET=true
+        printf '{'
+        printf '"cliVersion":"%s",' "$(json_escape "$CLI_VERSION")"
+        printf '"installDir":"%s",' "$(json_escape "$INSTALL_DIR")"
+        printf '"project":"%s",' "$(json_escape "$PROJECT")"
+        printf '"url":"%s",' "$(json_escape "$url")"
+        printf '"images":{"backend":"%s","frontend":"%s","gateway":"%s"},' \
+            "$(json_escape "$BACKEND_IMAGE")" "$(json_escape "$FRONTEND_IMAGE")" "$(json_escape "$GATEWAY_IMAGE")"
+        printf '"http":{"gateway":"%s","frontend":"%s","api":"%s"},' \
+            "$(json_escape "${http_gateway:-000}")" \
+            "$(json_escape "${http_frontend:-000}")" \
+            "$(json_escape "${http_api:-000}")"
+        printf '"services":['
+        for service in "${REQUIRED_SERVICES[@]}"; do
+            IFS='|' read -r state health <<< "$(service_state "$service")"
+            ports=$(service_ports "$service")
+            [[ $first -eq 0 ]] && printf ','
+            first=0
+            printf '{"name":"%s","state":"%s","health":"%s","ports":"%s"}' \
+                "$(json_escape "$service")" "$(json_escape "$state")" "$(json_escape "$health")" "$(json_escape "$ports")"
+            if [[ "$state" != "running" || ( "$health" != "healthy" && "$health" != "none" ) ]]; then
+                unhealthy=1
+            fi
+        done
+        printf '],"dataVolumes":['
+        first=1
+        for volume in $volumes; do
+            [[ $first -eq 0 ]] && printf ','
+            first=0
+            printf '"%s"' "$(json_escape "$volume")"
+        done
+        printf '],"healthy":'
+        if (( unhealthy == 0 )); then printf 'true'; else printf 'false'; fi
+        printf '}\n'
+        return "$unhealthy"
+    fi
+
+    printf '%s%sSentinelForge%s\n' "$BOLD" "$CYAN" "$NC"
+    printf '  Installation : %s\n' "$INSTALL_DIR"
+    printf '  Project      : %s\n' "$PROJECT"
+    printf '  CLI version  : %s\n' "$CLI_VERSION"
+    printf '  Images       : backend=%s frontend=%s\n' "$BACKEND_IMAGE" "$FRONTEND_IMAGE"
+    printf '\n  %-10s %-10s %-10s %s\n' "SERVICE" "STATE" "HEALTH" "PORTS"
+    for service in "${REQUIRED_SERVICES[@]}"; do
+        IFS='|' read -r state health <<< "$(service_state "$service")"
+        ports=$(service_ports "$service")
+        printf '  %-10s %-10s %-10s %s\n' "$service" "$state" "$health" "$ports"
+        if [[ "$state" != "running" || ( "$health" != "healthy" && "$health" != "none" ) ]]; then
+            unhealthy=1
+        fi
+    done
+
+    printf '\n  URL          : %s\n' "$url"
+    printf '  Data volumes : %s\n' "${volumes:-none found}"
+    if [[ "$no_http" != "true" ]] && command -v curl >/dev/null 2>&1; then
+        printf '  HTTP         : gateway=%s frontend=%s api=%s\n' "$http_gateway" "$http_frontend" "$http_api"
+    fi
+
+    if (( unhealthy != 0 )); then
+        log_warn "One or more required services are not healthy."
+        return 1
+    fi
+    log_success "All required services are healthy."
+    return 0
+}
+
+cmd_logs() {
+    local service="" tail="100" since="" follow="auto"
+    local -a pipe_status=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --tail)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--tail requires a number"
+                tail="$2"
+                shift 2
+                ;;
+            --tail=*) tail="${1#*=}"; shift ;;
+            --since)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--since requires a duration"
+                since="$2"
+                shift 2
+                ;;
+            --since=*) since="${1#*=}"; shift ;;
+            --no-follow) follow="no"; shift ;;
+            --follow) follow="yes"; shift ;;
+            -h|--help) usage_for logs; return 0 ;;
+            -*)
+                die_usage "Unknown logs option: $1"
+                ;;
+            *)
+                [[ -z "$service" ]] || die_usage "Only one service may be selected"
+                is_valid_log_service "$1" || die_usage "Unknown service: $1 (expected: ${LOG_SERVICES[*]})"
+                service="$1"
+                shift
+                ;;
+        esac
+    done
+
+    [[ "$tail" =~ ^[0-9]+$ ]] || die_usage "Invalid --tail: expected a number"
+
+    require_docker
+    load_config false
+    build_redaction_script
+
+    local -a args=(logs --no-color "--tail=${tail}")
+    if [[ -n "$since" ]]; then
+        args+=(--since "$since")
+    fi
+    if [[ "$follow" == "yes" || ( "$follow" == "auto" && -t 1 ) ]]; then
+        args+=(--follow)
+    fi
+    if [[ -n "$service" ]]; then
+        args+=("$service")
+    fi
+
+    log_warn "Logs may contain personal data. Secret values and credential-shaped text are redacted."
+    set +e
+    compose "${args[@]}" 2>&1 | redact_stream
+    pipe_status=("${PIPESTATUS[@]}")
+    set -e
+    if [[ "${pipe_status[1]:-0}" -ne 0 ]]; then
+        return 1
+    fi
+    return "${pipe_status[0]:-0}"
+}
+
+image_id() {
+    local ref="$1"
+    docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null | head -n 1 || true
+}
+
+pull_image_ref() {
+    local ref="$1" log_file="${TMP_WORK}/pull.log"
+    build_redaction_script
+    if docker pull "$ref" >"$log_file" 2>&1; then
+        if [[ "$QUIET" != "true" ]]; then
+            redact_file "$log_file"
+        fi
+        return 0
+    fi
+    log_error "Unable to pull ${ref}."
+    redact_file "$log_file" >&2
+    return 1
+}
+
+run_migrations() {
+    local log_file="${TMP_WORK}/migrate.log"
+    build_redaction_script
+
+    if [[ "$SKIP_MIGRATIONS" == "true" ]]; then
+        log_warn "Skipping database migrations (--skip-migrations). The backend may fail if the schema is outdated."
+        return 0
+    fi
+
+    log_info "Applying database migrations..."
+    if compose --profile tools run --rm --no-deps -T migrate >"$log_file" 2>&1; then
+        log_success "Database migrations are up to date."
+        return 0
+    fi
+
+    log_error "Database migration failed. Output is redacted below."
+    redact_file "$log_file" >&2
+    if grep -Eq "alembic\.ini|script_location|No such file or directory" "$log_file" 2>/dev/null; then
+        log_warn "The backend image may not contain Alembic migrations."
+        log_warn "Use an image built from this branch, or rebuild locally and set SENTINELFORGE_BACKEND_IMAGE."
+    fi
+    return 1
+}
+
+cmd_update() {
+    local target_tag="" check=false no_backup=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --tag)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--tag requires a value"
+                target_tag="$2"
+                shift 2
+                ;;
+            --tag=*) target_tag="${1#*=}"; shift ;;
+            --check) check=true; shift ;;
+            --no-backup) no_backup=true; shift ;;
+            --skip-migrations) SKIP_MIGRATIONS=true; shift ;;
+            --timeout)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--timeout requires seconds"
+                HEALTH_TIMEOUT="$2"
+                shift 2
+                ;;
+            --timeout=*) HEALTH_TIMEOUT="${1#*=}"; shift ;;
+            --no-http) NO_HTTP=true; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            -h|--help) usage_for update; return 0 ;;
+            *) die_usage "Unknown update option: $1" ;;
+        esac
+    done
+    [[ -z "$target_tag" ]] || is_valid_tag "$target_tag" || die_usage "Invalid --tag: unsupported characters"
+    [[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,3}$ ]] || die_usage "Invalid --timeout: expected seconds"
+
+    require_docker
+    load_config true
+    acquire_lock
+
+    local old_backend="$BACKEND_IMAGE" old_frontend="$FRONTEND_IMAGE"
+    local new_backend="$BACKEND_IMAGE" new_frontend="$FRONTEND_IMAGE"
+    local old_backend_id="" old_frontend_id="" new_backend_id="" new_frontend_id=""
+    local changed=false
+
+    if [[ -n "$target_tag" ]]; then
+        new_backend=$(image_with_tag "$old_backend" "$target_tag")
+        new_frontend=$(image_with_tag "$old_frontend" "$target_tag")
+    fi
+
+    if [[ "$check" == "true" ]]; then
+        old_backend_id=$(image_id "$old_backend")
+        old_frontend_id=$(image_id "$old_frontend")
+        if [[ -n "$target_tag" ]]; then
+            pull_image_ref "$new_backend" || die "Unable to check the backend image."
+            pull_image_ref "$new_frontend" || die "Unable to check the frontend image."
+        else
+            if ! run_compose pull backend frontend; then
+                die "Unable to pull images for the update check."
+            fi
+        fi
+        new_backend_id=$(image_id "$new_backend")
+        new_frontend_id=$(image_id "$new_frontend")
+        if [[ "$old_backend_id" != "$new_backend_id" || "$old_frontend_id" != "$new_frontend_id" ]]; then
+            log_success "Update available."
+            log_info "  backend : ${old_backend_id:-not-present} -> ${new_backend_id:-unknown}"
+            log_info "  frontend: ${old_frontend_id:-not-present} -> ${new_frontend_id:-unknown}"
+        else
+            log_success "Images are already up to date."
+        fi
+        return 0
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would update to:"
+        log_info "  backend  = ${new_backend}"
+        log_info "  frontend = ${new_frontend}"
+        [[ "$no_backup" == "true" ]] || log_info "Dry run: would create a pre-update backup in ${BACKUP_DIR}"
+        log_info "Dry run: would pull images, run migrations, recreate the stack and verify health."
+        return 0
+    fi
+
+    if [[ "$ASSUME_YES" != "true" ]]; then
+        log_warn "Updating pulls new images, runs forward-only migrations and recreates the application."
+        confirm_phrase "Type 'update' to continue: " "update" || die_cancelled
+    fi
+
+    if [[ "$no_backup" != "true" ]]; then
+        log_info "Creating a pre-update backup..."
+        create_backup "$BACKUP_DIR" true || die "Pre-update backup failed; aborting before any changes."
+        log_success "Pre-update backup: ${LAST_BACKUP_DUMP}"
+    else
+        log_warn "Skipping the pre-update backup (--no-backup)."
+    fi
+
+    if [[ "$new_backend" != "$old_backend" || "$new_frontend" != "$old_frontend" ]]; then
+        set_env_value "$ENV_FILE" SENTINELFORGE_BACKEND_IMAGE "$new_backend" \
+            || die "Unable to update SENTINELFORGE_BACKEND_IMAGE."
+        set_env_value "$ENV_FILE" SENTINELFORGE_FRONTEND_IMAGE "$new_frontend" \
+            || {
+                restore_env_value SENTINELFORGE_BACKEND_IMAGE "$old_backend"
+                die "Unable to update SENTINELFORGE_FRONTEND_IMAGE."
+            }
+        BACKEND_IMAGE="$new_backend"
+        FRONTEND_IMAGE="$new_frontend"
+        log_info "Updated image references in ${ENV_FILE}."
+    fi
+
+    log_step "Pulling updated images"
+    if ! run_compose pull backend frontend gateway; then
+        restore_env_value SENTINELFORGE_BACKEND_IMAGE "$old_backend"
+        restore_env_value SENTINELFORGE_FRONTEND_IMAGE "$old_frontend"
+        die "Unable to pull updated images. Configuration was restored to the previous image references."
+    fi
+
+    log_step "Applying database migrations"
+    if ! run_migrations; then
+        restore_env_value SENTINELFORGE_BACKEND_IMAGE "$old_backend"
+        restore_env_value SENTINELFORGE_FRONTEND_IMAGE "$old_frontend"
+        die "Update aborted during migrations. Containers were not recreated; configuration was restored."
+    fi
+
+    log_step "Recreating the application"
+    if ! run_compose up -d --remove-orphans; then
+        log_error "Update failed while recreating containers."
+        log_error "Previous images: backend=${old_backend} frontend=${old_frontend}"
+        log_error "To roll back, restore those image references in ${ENV_FILE} and run: ${CLI_NAME} start"
+        if [[ -n "$LAST_BACKUP_DUMP" ]]; then
+            log_error "Pre-update backup: ${LAST_BACKUP_DUMP}"
+        fi
+        exit 1
+    fi
+    run_compose restart gateway >/dev/null 2>&1 || true
+
+    if ! wait_for_stack_health "$HEALTH_TIMEOUT"; then
+        log_error "Update failed during health verification."
+        log_error "Previous images: backend=${old_backend} frontend=${old_frontend}"
+        if [[ -n "$LAST_BACKUP_DUMP" ]]; then
+            log_error "Pre-update backup: ${LAST_BACKUP_DUMP}"
+        fi
+        exit 1
+    fi
+    verify_routing
+    print_url_summary
+    log_success "Update completed successfully."
+}
+
+create_backup() {
+    local backup_dir="$1" quiet="${2:-false}"
+    local timestamp base dump config_archive manifest mode
+    local -a config_files=()
+
+    backup_dir=$(normalize_path "$backup_dir")
+    mkdir -p "$backup_dir" || die "Unable to create backup directory: ${backup_dir}"
+    mode=$(file_mode "$backup_dir")
+    if [[ "$mode" != "700" ]]; then
+        log_warn "Backup directory permissions are ${mode:-unknown}; tightening to 0700."
+        chmod 700 "$backup_dir" 2>/dev/null \
+            || die "Unable to set permissions 0700 on ${backup_dir}. Fix ownership and re-run."
+    fi
+
+    IFS='|' read -r _ health <<< "$(service_state postgres)"
+    if [[ "$health" != "healthy" ]]; then
+        die "PostgreSQL is not healthy; refusing to create an inconsistent backup."
+    fi
+
+    timestamp=$(date -u +%Y%m%dT%H%M%SZ)
+    base="${backup_dir}/sentinelforge-${POSTGRES_DB}-${timestamp}"
+    dump="${base}.dump"
+    config_archive="${base}-config.tar.gz"
+    manifest="${base}.manifest"
+
+    if [[ -e "$dump" ]]; then
+        die "Backup file already exists: ${dump}"
+    fi
+
+    log_info "Creating PostgreSQL dump..."
+    if ! compose exec -T postgres pg_dump \
+        -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+        --format=custom --no-owner --no-privileges \
+        >"${TMP_WORK}/backup.dump" 2>"${TMP_WORK}/backup.err"; then
+        log_error "Database backup failed. No file was created."
+        redact_file "${TMP_WORK}/backup.err" >&2
+        rm -f "${TMP_WORK}/backup.dump"
+        return 1
+    fi
+
+    if [[ ! -s "${TMP_WORK}/backup.dump" ]]; then
+        rm -f "${TMP_WORK}/backup.dump"
+        die "Database backup produced an empty file."
+    fi
+    if [[ "$(head -c 5 "${TMP_WORK}/backup.dump")" != "PGDMP" ]]; then
+        rm -f "${TMP_WORK}/backup.dump"
+        die "Database backup does not look like a PostgreSQL custom-format dump."
+    fi
+    chmod 600 "${TMP_WORK}/backup.dump"
+    mv -f "${TMP_WORK}/backup.dump" "$dump" || die "Unable to finalize ${dump}."
+    chmod 600 "$dump"
+
+    if [[ "$INCLUDE_CONFIG" == "true" ]]; then
+        [[ -f "${INSTALL_DIR}/.env" ]] && config_files+=(".env")
+        [[ -f "${INSTALL_DIR}/docker-compose.yml" ]] && config_files+=("docker-compose.yml")
+        [[ -d "${INSTALL_DIR}/config" ]] && config_files+=("config")
+        if [[ ${#config_files[@]} -gt 0 ]]; then
+            log_info "Creating configuration archive..."
+            if ! tar -czf "${TMP_WORK}/backup-config.tar.gz" -C "$INSTALL_DIR" "${config_files[@]}" \
+                >/dev/null 2>"${TMP_WORK}/tar.err"; then
+                log_warn "Configuration archive failed; the database dump is still valid."
+                redact_file "${TMP_WORK}/tar.err" >&2
+                config_archive=""
+            else
+                chmod 600 "${TMP_WORK}/backup-config.tar.gz"
+                mv -f "${TMP_WORK}/backup-config.tar.gz" "$config_archive" \
+                    || die "Unable to finalize ${config_archive}."
+                chmod 600 "$config_archive"
+            fi
+        fi
+    fi
+
+    {
+        printf 'created_utc=%s\n' "$timestamp"
+        printf 'cli_version=%s\n' "$CLI_VERSION"
+        printf 'project=%s\n' "$PROJECT"
+        printf 'database=%s\n' "$POSTGRES_DB"
+        printf 'backend_image=%s\n' "$BACKEND_IMAGE"
+        printf 'frontend_image=%s\n' "$FRONTEND_IMAGE"
+        printf 'dump=%s\n' "$(basename "$dump")"
+        if [[ -n "$config_archive" ]]; then
+            printf 'config_archive=%s\n' "$(basename "$config_archive")"
+        fi
+    } > "$manifest"
+    chmod 600 "$manifest"
+
+    LAST_BACKUP_DUMP="$dump"
+    LAST_BACKUP_CONFIG="$config_archive"
+    LAST_BACKUP_MANIFEST="$manifest"
+
+    if [[ "$quiet" != "true" ]]; then
+        log_success "Database backup: ${dump}"
+        [[ -n "$config_archive" ]] && log_success "Configuration archive: ${config_archive}"
+        log_info "Manifest: ${manifest}"
+        log_warn "Backups contain sensitive data. Encrypt them before storage or transfer."
+    fi
+    return 0
+}
+
+cmd_backup() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --backup-dir)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--backup-dir requires a path"
+                BACKUP_DIR="$2"
+                shift 2
+                ;;
+            --backup-dir=*) BACKUP_DIR="${1#*=}"; shift ;;
+            --no-config) INCLUDE_CONFIG=false; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            -h|--help) usage_for backup; return 0 ;;
+            *) die_usage "Unknown backup option: $1" ;;
+        esac
+    done
+
+    require_docker
+    load_config false
+    acquire_lock
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would create a PostgreSQL dump in $(normalize_path "$BACKUP_DIR")"
+        [[ "$INCLUDE_CONFIG" == "true" ]] && log_info "Dry run: would include a configuration archive."
+        return 0
+    fi
+
+    if ! create_backup "$BACKUP_DIR" false; then
+        exit 1
+    fi
+}
+
+cmd_restore() {
+    local dump="" no_safety_backup=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --yes|-y) ASSUME_YES=true; shift ;;
+            --no-safety-backup) no_safety_backup=true; shift ;;
+            --skip-migrations) SKIP_MIGRATIONS=true; shift ;;
+            --timeout)
+                [[ $# -ge 2 && -n "$2" ]] || die_usage "--timeout requires seconds"
+                HEALTH_TIMEOUT="$2"
+                shift 2
+                ;;
+            --timeout=*) HEALTH_TIMEOUT="${1#*=}"; shift ;;
+            --no-http) NO_HTTP=true; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            -h|--help) usage_for restore; return 0 ;;
+            -*)
+                die_usage "Unknown restore option: $1"
+                ;;
+            *)
+                [[ -z "$dump" ]] || die_usage "Only one dump file may be specified"
+                dump="$1"
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "$dump" ]] || die_usage "restore requires a dump file path"
+    [[ "$HEALTH_TIMEOUT" =~ ^[1-9][0-9]{0,3}$ ]] || die_usage "Invalid --timeout: expected seconds"
+    [[ -f "$dump" ]] || die "Dump file not found: ${dump}"
+    [[ -r "$dump" ]] || die "Dump file is not readable: ${dump}"
+    [[ -s "$dump" ]] || die "Dump file is empty: ${dump}"
+    [[ "$(head -c 5 "$dump")" == "PGDMP" ]] \
+        || die "Not a PostgreSQL custom-format dump: ${dump}"
+
+    require_docker
+    load_config true
+    acquire_lock
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would restore ${dump} into ${POSTGRES_DB}."
+        [[ "$no_safety_backup" == "true" ]] || log_info "Dry run: would create a safety backup in ${BACKUP_DIR}"
+        log_info "Dry run: would stop backend/frontend/gateway, run pg_restore, migrate and restart."
+        return 0
+    fi
+
+    log_warn "Restoring overwrites the current schema and data."
+    log_warn "PostgreSQL data, user accounts, audit logs and security alerts will be replaced by the dump."
+    if [[ "$ASSUME_YES" != "true" ]]; then
+        confirm_phrase "Type 'RESTORE DATA' to continue: " "RESTORE DATA" || die_cancelled
+    fi
+
+    if [[ "$no_safety_backup" != "true" ]]; then
+        log_info "Creating a safety backup before restoring..."
+        create_backup "$BACKUP_DIR" true || die "Safety backup failed; aborting restore."
+        log_success "Safety backup: ${LAST_BACKUP_DUMP}"
+    else
+        log_warn "Skipping the safety backup (--no-safety-backup)."
+    fi
+
+    log_step "Stopping application containers"
+    if ! run_compose stop backend frontend gateway; then
+        die "Unable to stop application containers; restore was not attempted."
+    fi
+
+    log_info "Restoring database from ${dump}..."
+    if ! compose exec -T postgres pg_restore \
+        -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+        --clean --if-exists --no-owner --no-privileges --exit-on-error \
+        < "$dump" >"${TMP_WORK}/restore.log" 2>&1; then
+        log_error "Database restore failed. Output is redacted below."
+        redact_file "${TMP_WORK}/restore.log" >&2
+        log_warn "Restarting the application with the existing database state..."
+        run_compose up -d --remove-orphans >/dev/null 2>&1 || true
+        exit 1
+    fi
+    log_success "Database restore completed."
+
+    if [[ "$SKIP_MIGRATIONS" != "true" ]]; then
+        log_info "Applying migrations to the restored database..."
+        if ! run_migrations; then
+            log_error "Restore succeeded, but migrations failed. The application may not start."
+            log_error "Restore the safety backup if the schema is incompatible: ${LAST_BACKUP_DUMP:-none}"
+            run_compose up -d --remove-orphans >/dev/null 2>&1 || true
+            exit 1
+        fi
+    fi
+
+    log_step "Restarting the application"
+    if ! run_compose up -d --remove-orphans; then
+        die "Restore succeeded, but the application failed to start. Inspect logs with: ${CLI_NAME} logs"
+    fi
+    run_compose restart gateway >/dev/null 2>&1 || true
+    wait_for_stack_health "$HEALTH_TIMEOUT"
+    verify_routing
+    print_url_summary
+    log_success "Restore completed successfully."
+}
+
+cmd_uninstall() {
+    local purge=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --purge-data) purge=true; shift ;;
+            --yes|-y) ASSUME_YES=true; shift ;;
+            --dry-run) DRY_RUN=true; shift ;;
+            -h|--help) usage_for uninstall; return 0 ;;
+            *) die_usage "Unknown uninstall option: $1" ;;
+        esac
+    done
+
+    require_docker
+    load_config false
+    acquire_lock
+
+    local volumes
+    volumes=$(docker volume ls --filter "label=com.docker.compose.project=${PROJECT}" --format '{{.Name}}' 2>/dev/null || true)
+
+    if [[ "$purge" == "true" ]]; then
+        log_warn "PURGE MODE: PostgreSQL and Redis data volumes will be DELETED."
+        log_warn "User accounts, audit logs and security alerts are unrecoverable."
+        if [[ -n "$volumes" ]]; then
+            log_warn "Volumes selected for deletion:"
+            printf '%s\n' "$volumes" >&2
+        else
+            log_warn "No project-labelled volumes were found."
+        fi
+    else
+        log_info "Data volumes, .env and the installation directory will be preserved."
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry run: would run: docker compose ... down --remove-orphans"
+        if [[ "$purge" == "true" ]]; then
+            log_info "Dry run: would additionally run: docker compose ... down --volumes --remove-orphans"
+        fi
+        log_info "Dry run complete. Nothing was changed."
+        return 0
+    fi
+
+    if [[ "$ASSUME_YES" != "true" ]]; then
+        confirm_phrase "Type 'uninstall' to remove SentinelForge containers and network: " "uninstall" \
+            || die_cancelled
+    fi
+
+    log_info "Stopping and removing containers and the Compose network..."
+    if ! run_compose down --remove-orphans; then
+        die "Unable to remove containers and network."
+    fi
+
+    if [[ "$purge" == "true" ]]; then
+        if ! confirm_phrase "This permanently deletes PostgreSQL/Redis volumes. Type 'DELETE DATA' to continue: " "DELETE DATA"; then
+            log_warn "Data purge cancelled. Containers are stopped; volumes were NOT deleted."
+            exit 4
+        fi
+        log_info "Deleting persistent Docker volumes..."
+        if ! run_compose down --volumes --remove-orphans; then
+            die "Unable to delete persistent volumes."
+        fi
+        log_success "Containers, network and persistent Docker volumes were removed."
+    else
+        log_success "Containers and network removed. Persistent volumes were preserved."
+    fi
+
+    printf '\n%s%sUninstall complete.%s\n\n' "$GREEN" "$BOLD" "$NC"
+    if [[ "$purge" == "true" ]]; then
+        printf '  Removed:\n'
+        printf '    - PostgreSQL and Redis Docker volumes\n'
+        printf '\n  Preserved:\n'
+    else
+        printf '  Preserved:\n'
+        printf '    - PostgreSQL and Redis Docker volumes\n'
+    fi
+    printf '    - Installation directory: %s\n' "$INSTALL_DIR"
+    printf '    - Environment file:        %s (mode 0600)\n' "$ENV_FILE"
+    printf '    - Kubernetes resources and PVCs (never touched by this CLI)\n'
+
+    if [[ "$purge" == "true" ]]; then
+        printf '\n  Data volumes were purged. A reinstall starts with an empty database.\n'
+    else
+        printf '\n  To reinstall with the same data and configuration:\n'
+        printf '    %s install\n' "$CLI_NAME"
+    fi
+
+    printf '\n  To remove the configuration after taking a secure backup:\n'
+    printf '    rm -rf %s\n' "$INSTALL_DIR"
+}
+
+cmd_doctor() {
+    local failures=0 check config_ok=false url
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help) usage_for doctor; return 0 ;;
+            *) die_usage "Unknown doctor option: $1" ;;
+        esac
+    done
+
+    detect_os
+
+    printf '%s%sSentinelForge doctor%s\n' "$BOLD" "$CYAN" "$NC"
+
+    if command -v docker >/dev/null 2>&1; then
+        printf '  [ OK ] Docker CLI: %s\n' "$(docker --version 2>/dev/null || printf 'available')"
+    else
+        printf '  [FAIL] Docker CLI is not installed.\n'
+        failures=$((failures + 1))
+    fi
+
+    if command -v docker >/dev/null 2>&1 && docker compose version --short >/dev/null 2>&1; then
+        printf '  [ OK ] Docker Compose: %s\n' "$(docker compose version --short 2>/dev/null)"
+    else
+        printf '  [FAIL] Docker Compose v2 is not available.\n'
+        failures=$((failures + 1))
+    fi
+
+    if command -v docker >/dev/null 2>&1 && docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+        printf '  [ OK ] Docker daemon is reachable.\n'
+    else
+        printf '  [FAIL] Docker daemon is not reachable.\n'
+        failures=$((failures + 1))
+    fi
+
+    if [[ -d "$INSTALL_DIR" ]]; then
+        printf '  [ OK ] Installation directory exists: %s\n' "$INSTALL_DIR"
+        local mode
+        mode=$(file_mode "$INSTALL_DIR")
+        if [[ "$mode" == "700" ]]; then
+            printf '  [ OK ] Installation directory mode is 0700.\n'
+        else
+            printf '  [WARN] Installation directory mode is %s; expected 0700.\n' "${mode:-unknown}"
+        fi
+    else
+        printf '  [FAIL] Installation directory not found: %s\n' "$INSTALL_DIR"
+        failures=$((failures + 1))
+    fi
+
+    if [[ -f "$ENV_FILE" ]]; then
+        local env_mode
+        env_mode=$(file_mode "$ENV_FILE")
+        if [[ "$env_mode" == "600" ]]; then
+            printf '  [ OK ] Environment file mode is 0600.\n'
+        else
+            printf '  [WARN] Environment file mode is %s; expected 0600.\n' "${env_mode:-unknown}"
+        fi
+    else
+        printf '  [FAIL] Environment file not found: %s\n' "$ENV_FILE"
+        failures=$((failures + 1))
+    fi
+
+    # Validate in a subshell first so a bad configuration is reported rather
+    # than aborting doctor. When it passes, load into this shell so the service
+    # and HTTP checks below have the project name and URL.
+    if ( load_config true false ) >/dev/null 2>&1; then
+        printf '  [ OK ] Configuration keys and values are valid.\n'
+        if load_config true false >/dev/null 2>&1; then
+            config_ok=true
+        fi
+    else
+        printf '  [FAIL] Configuration validation failed. Run a normal command for details.\n'
+        failures=$((failures + 1))
+    fi
+
+    if [[ "$config_ok" == "true" ]] && command -v docker >/dev/null 2>&1 \
+        && docker info >/dev/null 2>&1; then
+        for check in "${REQUIRED_SERVICES[@]}"; do
+            IFS='|' read -r _ health <<< "$(service_state "$check")"
+            if [[ "$health" == "healthy" || "$health" == "none" ]]; then
+                printf '  [ OK ] Service %s: %s\n' "$check" "$health"
+            else
+                printf '  [FAIL] Service %s: %s\n' "$check" "$health"
+                failures=$((failures + 1))
+            fi
+        done
+        if [[ "$NO_HTTP" != "true" ]] && command -v curl >/dev/null 2>&1; then
+            url=$(app_url)
+            if [[ "$(http_code "${url}/healthz")" == "200" ]]; then
+                printf '  [ OK ] Gateway HTTP health endpoint responded.\n'
+            else
+                printf '  [FAIL] Gateway HTTP health endpoint did not return 200.\n'
+                failures=$((failures + 1))
+            fi
+        fi
+    fi
+
+    printf '\n'
+    if (( failures == 0 )); then
+        log_success "All doctor checks passed."
+        return 0
+    fi
+    log_error "Doctor found ${failures} problem(s)."
+    return 1
+}
+
+cmd_version() {
+    local json="$JSON_OUTPUT" installer_version="" compose_version="unavailable"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) json=true; shift ;;
+            -h|--help) usage_for version; return 0 ;;
+            *) die_usage "Unknown version option: $1" ;;
+        esac
+    done
+
+    if [[ -f "${INSTALL_DIR}/.installer-version" ]]; then
+        installer_version=$(head -n 1 "${INSTALL_DIR}/.installer-version" 2>/dev/null || true)
+    fi
+    if [[ -f "$ENV_FILE" ]]; then
+        PROJECT=$(env_value "$ENV_FILE" COMPOSE_PROJECT_NAME 2>/dev/null || true)
+        BACKEND_IMAGE=$(env_value "$ENV_FILE" SENTINELFORGE_BACKEND_IMAGE 2>/dev/null || true)
+        FRONTEND_IMAGE=$(env_value "$ENV_FILE" SENTINELFORGE_FRONTEND_IMAGE 2>/dev/null || true)
+    fi
+    if command -v docker >/dev/null 2>&1 && docker compose version --short >/dev/null 2>&1; then
+        compose_version=$(docker compose version --short 2>/dev/null || printf 'unavailable')
+    fi
+
+    if [[ "$json" == "true" ]]; then
+        printf '{'
+        printf '"cliVersion":"%s",' "$(json_escape "$CLI_VERSION")"
+        printf '"installerVersion":"%s",' "$(json_escape "$installer_version")"
+        printf '"installDir":"%s",' "$(json_escape "$INSTALL_DIR")"
+        printf '"project":"%s",' "$(json_escape "$PROJECT")"
+        printf '"backendImage":"%s",' "$(json_escape "$BACKEND_IMAGE")"
+        printf '"frontendImage":"%s",' "$(json_escape "$FRONTEND_IMAGE")"
+        printf '"dockerCompose":"%s"' "$(json_escape "$compose_version")"
+        printf '}\n'
+        return 0
+    fi
+
+    printf 'sentinelforge CLI %s\n' "$CLI_VERSION"
+    printf 'Installer marker : %s\n' "${installer_version:-not installed}"
+    printf 'Installation     : %s\n' "$INSTALL_DIR"
+    printf 'Project          : %s\n' "${PROJECT:-not installed}"
+    printf 'Backend image    : %s\n' "${BACKEND_IMAGE:-not installed}"
+    printf 'Frontend image   : %s\n' "${FRONTEND_IMAGE:-not installed}"
+    printf 'Docker Compose   : %s\n' "$compose_version"
+}
+
+# ------------------------------------------------------------------------------
+# Main
+# ------------------------------------------------------------------------------
+main() {
+    local status=0
+    local -a cargs=()
+
+    TMP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/sentinelforge-cli.XXXXXX") \
+        || die "Unable to create a temporary directory."
+    trap cleanup EXIT
+    trap 'on_err "$LINENO"' ERR
+
+    parse_global_args "$@"
+    extract_command_globals
+    validate_timeout_settings
+
+    # Remove ambient Compose variables before this script assigns COMPOSE_FILE.
+    sanitize_compose_environment
+
+    INSTALL_DIR=$(normalize_path "$INSTALL_DIR")
+    if [[ -n "$ENV_FILE_OVERRIDE" ]]; then
+        ENV_FILE=$(normalize_path "$ENV_FILE_OVERRIDE")
+    else
+        ENV_FILE="${INSTALL_DIR}/.env"
+    fi
+    if [[ -n "$COMPOSE_FILE_OVERRIDE" ]]; then
+        COMPOSE_FILE=$(normalize_path "$COMPOSE_FILE_OVERRIDE")
+    else
+        COMPOSE_FILE="${INSTALL_DIR}/docker-compose.yml"
+    fi
+
+    if [[ ${#COMMAND_ARGS[@]} -gt 0 ]]; then
+        cargs=("${COMMAND_ARGS[@]}")
+    fi
+
+    # Capture intentional non-zero statuses (unhealthy status, doctor findings,
+    # installer failures) without tripping the ERR trap.
+    case "$COMMAND" in
+        help|-h|--help) usage ;;
+        install) cmd_install ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        start) cmd_start ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        stop) cmd_stop ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        restart) cmd_restart ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        status) cmd_status ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        logs) cmd_logs ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        update) cmd_update ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        backup) cmd_backup ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        restore) cmd_restore ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        uninstall) cmd_uninstall ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        doctor) cmd_doctor ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        version|--version) cmd_version ${cargs[@]+"${cargs[@]}"} || status=$? ;;
+        *) die_usage "Unknown command: ${COMMAND}" ;;
+    esac
+    exit "$status"
+}
+
+main "$@"

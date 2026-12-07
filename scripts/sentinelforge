@@ -25,7 +25,6 @@ set +x
 
 readonly CLI_NAME="sentinelforge"
 readonly CLI_VERSION="1.0.0"
-readonly DEFAULT_PROJECT="sentinelforge"
 readonly DEFAULT_PORT="8080"
 readonly DEFAULT_BIND="127.0.0.1"
 readonly DEFAULT_HEALTH_TIMEOUT=240
@@ -35,8 +34,6 @@ readonly DEFAULT_POLL_INTERVAL=3
 readonly COMPOSE_MIN_MAJOR=2
 readonly DEFAULT_REPO="jay240322/sentinelforge"
 readonly DEFAULT_REF="main"
-readonly BACKEND_IMAGE_REPO="joypatel2403/sentinelforge-backend"
-readonly FRONTEND_IMAGE_REPO="joypatel2403/sentinelforge-frontend"
 readonly REQUIRED_SERVICES=(postgres redis backend frontend gateway)
 readonly ALL_SERVICES=(postgres redis backend frontend gateway)
 readonly LOG_SERVICES=(gateway frontend backend postgres redis migrate)
@@ -78,15 +75,11 @@ PROJECT=""
 PORT="$DEFAULT_PORT"
 BIND_ADDRESS="$DEFAULT_BIND"
 POSTGRES_USER=""
-POSTGRES_PASSWORD=""
 POSTGRES_DB=""
-JWT_SECRET_KEY=""
 BACKEND_IMAGE=""
 FRONTEND_IMAGE=""
 GATEWAY_IMAGE=""
 LAST_BACKUP_DUMP=""
-LAST_BACKUP_CONFIG=""
-LAST_BACKUP_MANIFEST=""
 
 OS_FAMILY=""
 TMP_WORK=""
@@ -164,7 +157,7 @@ die_not_installed() {
 }
 
 die_cancelled() {
-    log_error "${1:-Operation cancelled. Nothing was changed.}"
+    log_error "Operation cancelled. Nothing was changed."
     exit 4
 }
 
@@ -875,9 +868,7 @@ validate_env() {
     fi
 
     POSTGRES_USER="$user"
-    POSTGRES_PASSWORD="$password"
     POSTGRES_DB="$database"
-    JWT_SECRET_KEY="$jwt"
     BACKEND_IMAGE="$backend"
     FRONTEND_IMAGE="$frontend"
     GATEWAY_IMAGE="$gateway"
@@ -1101,7 +1092,8 @@ service_ports() {
 }
 
 show_service_logs() {
-    local service="$1" log_file="${TMP_WORK}/service-${service}.log"
+    local service="$1"
+    local log_file="${TMP_WORK}/service-${service}.log"
     printf '\n--- last 50 log lines: %s (secrets redacted) ---\n' "$service" >&2
     compose logs --no-color --tail=50 "$service" >"$log_file" 2>&1 || true
     redact_file "$log_file" >&2 || true
@@ -1688,7 +1680,6 @@ cmd_update() {
     local old_backend="$BACKEND_IMAGE" old_frontend="$FRONTEND_IMAGE"
     local new_backend="$BACKEND_IMAGE" new_frontend="$FRONTEND_IMAGE"
     local old_backend_id="" old_frontend_id="" new_backend_id="" new_frontend_id=""
-    local changed=false
 
     if [[ -n "$target_tag" ]]; then
         new_backend=$(image_with_tag "$old_backend" "$target_tag")
@@ -1879,8 +1870,6 @@ create_backup() {
     chmod 600 "$manifest"
 
     LAST_BACKUP_DUMP="$dump"
-    LAST_BACKUP_CONFIG="$config_archive"
-    LAST_BACKUP_MANIFEST="$manifest"
 
     if [[ "$quiet" != "true" ]]; then
         log_success "Database backup: ${dump}"

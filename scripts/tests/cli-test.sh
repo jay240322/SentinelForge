@@ -15,8 +15,6 @@ set -Eeuo pipefail
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 CLI_SCRIPT="${ROOT_DIR}/scripts/sentinelforge"
 INSTALL_CLI_SCRIPT="${ROOT_DIR}/scripts/install-cli.sh"
-INSTALL_SCRIPT="${ROOT_DIR}/scripts/install.sh"
-UNINSTALL_SCRIPT="${ROOT_DIR}/scripts/uninstall.sh"
 
 WORK_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/sentinelforge-cli-tests.XXXXXX")
 STUB_BIN="${WORK_ROOT}/bin"
